@@ -4,6 +4,118 @@
 
 PATH=/bin:/usr/bin:/sbin:/usr/sbin
 
+if command -v ip >/dev/null 2>&1; then
+	first_address()
+	{
+		ip -4 -o addr show dev "${interface}" | {
+			read -r _ _ _ address _ && echo "${address}"
+		}
+	}
+
+	update_interface()
+	{
+		local old prefix brd
+
+		# no subnet mask in the lease: use the classful prefix, as ifconfig
+		# does; a /32 would leave the router unreachable
+		prefix="${mask}"
+		if [ -z "${prefix}" ]; then
+			if [ "${ip%%.*}" -lt 128 ]; then
+				prefix=8
+			elif [ "${ip%%.*}" -lt 192 ]; then
+				prefix=16
+			else
+				prefix=24
+			fi
+		fi
+
+		# "+" has ip derive the broadcast address from the prefix
+		brd="${broadcast:-+}"
+
+		old="$(first_address)"
+		if [ -n "${old}" ] && [ "${old}" != "${ip}/${prefix}" ]; then
+			ip -4 addr del "${old}" dev "${interface}" || return 1
+		fi
+		ip -4 addr replace "${ip}/${prefix}" broadcast "${brd}" \
+			dev "${interface}" || return 1
+		ip link set dev "${interface}" up || return 1
+		# last, so a refused mtu leaves the interface up, as ifconfig does
+		if [ -n "${mtu}" ]; then
+			ip link set dev "${interface}" mtu "${mtu}"
+		fi
+	}
+
+	clear_interface()
+	{
+		local old
+
+		old="$(first_address)"
+		if [ -n "${old}" ]; then
+			ip -4 addr del "${old}" dev "${interface}" || return 1
+		fi
+		ip link set dev "${interface}" up
+	}
+
+	# prepend: add refuses a second route to a destination, route does not
+	add_route()
+	{
+		local destination="$1"
+		local gateway="$2"
+
+		ip -4 route prepend "${destination}" ${gateway:+via "${gateway}"} \
+			${metric} dev "${interface}"
+	}
+
+	add_default_route()
+	{
+		local gateway="$1"
+
+		ip -4 route prepend default via "${gateway}" ${metric} \
+			dev "${interface}"
+	}
+
+	del_default_route()
+	{
+		ip -4 route del default dev "${interface}"
+	}
+else
+	update_interface()
+	{
+		[ -n "${broadcast}" ] && broadcast="broadcast ${broadcast}"
+		[ -n "${subnet}" ] && netmask="netmask ${subnet}"
+		[ -n "${mtu}" ] && mtu="mtu ${mtu}"
+		ifconfig "${interface}" ${ip} ${broadcast} ${netmask} ${mtu}
+	}
+
+	clear_interface()
+	{
+		ifconfig "${interface}" 0.0.0.0
+	}
+
+	add_route()
+	{
+		local destination="$1"
+		local gateway="$2"
+		local type=net
+
+		[ "${destination##*/}" -eq 32 ] && type=host
+		route add -${type} "${destination}" ${gateway:+gw "${gateway}"} \
+			${metric} dev "${interface}"
+	}
+
+	add_default_route()
+	{
+		local gateway="$1"
+
+		route add default gw "${gateway}" ${metric} dev "${interface}"
+	}
+
+	del_default_route()
+	{
+		route del default dev "${interface}"
+	}
+fi
+
 peer_var()
 {
 	[ -n "$1" ] && [ "$1" != "yes" ]
@@ -54,14 +166,6 @@ update_hostname()
 	[ -z "${myhost}" ] || [ "${myhost}" = "(none)" ] && hostname "${hostname}"
 }
 
-update_interface()
-{
-	[ -n "${broadcast}" ] && broadcast="broadcast ${broadcast}"
-	[ -n "${subnet}" ] && netmask="netmask ${subnet}"
-	[ -n "${mtu}" ] && mtu="mtu ${mtu}"
-	ifconfig "${interface}" ${ip} ${broadcast} ${netmask} ${mtu}
-}
-
 update_classless_routes()
 {
 	if [ -n "${staticroutes}" ] ; then
@@ -69,13 +173,12 @@ update_classless_routes()
 		metric=
 		[ -n "${IF_METRIC}" ] && metric="metric ${IF_METRIC}"
 		while [ -n "$1" ] && [ -n "$2" ] && [ $max_routes -gt 0 ]; do
-			gw_arg=
+			gw=
 			if [ "$2" != '0.0.0.0' ]; then
-				gw_arg="gw $2"
+				gw="$2"
 			fi
 
-			[ ${1##*/} -eq 32 ] && type=host || type=net
-			route add -$type "$1" ${gw_arg} ${metric} dev "${interface}"
+			add_route "$1" "${gw}"
 			max=$((max-1))
 			shift 2
 		done
@@ -94,17 +197,17 @@ update_routes()
 		metric=
 		[ -n "${IF_METRIC}" ] && metric="metric ${IF_METRIC}"
 		for i in ${router} ; do
-			route add default gw "${i}" ${metric} dev "${interface}"
+			add_default_route "${i}"
 		done
 	fi
 }
 
 deconfig()
 {
-	ifconfig "${interface}" 0.0.0.0
+	clear_interface
 
 	if ! peer_var "${PEER_ROUTERS}" ; then
-		while route del default dev "${interface}" >/dev/null 2>&1; do
+		while del_default_route >/dev/null 2>&1; do
 			:
 		done
 	fi
